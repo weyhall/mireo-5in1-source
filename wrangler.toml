@@ -1,0 +1,11 @@
+name = "mireo-5in1"
+main = "worker.js"
+compatibility_date = "2024-11-01"
+workers_dev = true
+
+# 可选：启用 X-API-Key 鉴权（强烈建议，否则你的 Worker 谁拿到地址都能白嫖）
+# 不要写在这里，用命令注入 secret：
+#   npx wrangler secret put API_KEY
+#
+# [vars]
+# API_KEY = "plaintext-not-recommended"

@@ -1,0 +1,13 @@
+# 个人部署地址与密钥，绝不入库
+mireo-5in1.mireosource
+*.mireosource
+!*.mireosource.example
+
+.wrangler/
+node_modules/
+.dev.vars
+.dev.vars.*
+*.log
+.DS_Store
+.idea/
+.vscode/

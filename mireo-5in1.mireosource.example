@@ -1,0 +1,8 @@
+{
+  "schema": "mireo.source.v1",
+  "name": "五平台聚合音源",
+  "baseURL": "https://<你的worker名>.<你的账户>.workers.dev",
+  "auth": {
+    "type": "none"
+  }
+}

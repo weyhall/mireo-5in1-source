@@ -1,0 +1,10 @@
+{
+  "name": "mireo-5in1-source",
+  "version": "1.0.0",
+  "type": "module",
+  "private": true,
+  "main": "server.mjs",
+  "scripts": {
+    "start": "node server.mjs"
+  }
+}
