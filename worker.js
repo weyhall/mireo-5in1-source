@@ -215,12 +215,15 @@ function wyTrack(s) {
 /** 酷我曲目映射（搜索用大写字段，歌单用小写字段） */
 function kwTrack(s) {
   const rid = String(s.id || s.MUSICRID || s.DC_TARGETID || '').replace(/^MUSIC_/, '');
+  const title = clean(s.name || s.SONGNAME);
+  const artist = clean(s.artist || s.ARTIST);
   const pic = s.albumpic || null;
   const short = s.web_albumpic_short;
   return {
-    id: `kw_${rid}`,
-    title: clean(s.name || s.SONGNAME),
-    artist: clean(s.artist || s.ARTIST),
+    // 编入歌名+歌手：yy 中转配额耗尽时才能跨平台回退
+    id: rid ? `kw_${rid}_${b64url(`${title}|${artist}`)}` : `kw_${rid}`,
+    title,
+    artist,
     album: clean(s.album || s.ALBUM),
     // 榜单接口的 duration 是垃圾值（1/5 秒），真实时长在 song_duration
     duration: Number(s.song_duration || s.duration || s.DURATION || 0) || null,
@@ -401,11 +404,21 @@ const PLATFORMS = {
 
     async stream(id, quality) {
       const q = quality === 'flac' ? 'flac' : quality;
+      // 1) GD 是独立第三方通道，不占 yy 中转的每日配额，优先用
+      const br = { '128k': '128', '320k': '320', flac: '740' }[q] || '320';
+      try {
+        const d = await jget(
+          `https://music-api.gdstudio.xyz/api.php?use_xbridge3=true&loader_name=forest&need_sec_link=1&sec_link_scene=im&theme=light&types=url&source=netease&id=${id}&br=${br}`,
+          { headers: { 'User-Agent': 'LX-Music-Mobile' } },
+          10000
+        );
+        if (d?.url) return d.url;
+      } catch {}
+      // 2) yy 中转兜底（免费额度有限，失败时可能返回 429 / 503）
       try {
         const d = await jget(`https://yy.zddyr.top/lx/api/?source=wy&songmid=${id}&quality=${q}`);
         if (d?.url) return d.url;
       } catch {}
-      // 备用通道 c.wwwweb.top 已确认失效（410 / ECONNRESET），不再浪费一次请求
       throw new Error('网易云解析失败');
     },
     async lyrics(id) {
@@ -632,13 +645,28 @@ const PLATFORMS = {
     },
 
     async stream(id, quality) {
-      // 上游 nmobi.kuwo.cn 对中国大陆以外的 IP 直接返回 407（地区限制），
-      // 改用 yy.zddyr.top 的中转接口，并在服务端把 302 解析成最终 CDN 直链。
+      // ID 形如 kw_<rid>_<base64(歌名|歌手)>；旧 ID 只有 rid，照样兼容
+      const parts = String(id).split('_');
+      const rid = parts[0];
+      const enc = parts.slice(1).join('_');
+      let info = null;
+      if (enc) {
+        try {
+          const [title, artist] = unb64url(enc).split('|');
+          info = { title, artist };
+        } catch {}
+      }
       const q = { '128k': '128k', '320k': '320k', flac: 'flac' }[quality] || '320k';
-      const d = await jget(
-        `https://yy.zddyr.top/lx/api/?source=kw&rid=${id}&quality=${q}`
-      );
-      if (d?.url) return await followFinal(d.url);
+      // 1) yy 中转：有配额时同平台音质最准，失败时（429/503）走回退
+      try {
+        const d = await jget(`https://yy.zddyr.top/lx/api/?source=kw&rid=${rid}&quality=${q}`);
+        if (d?.url) return await followFinal(d.url);
+      } catch {}
+      // 2) 跨平台回退：同名歌 → 网易云（GD 通道，不占 yy 配额）
+      if (info) {
+        const res = await crossResolveByInfo(info.title, info.artist, quality);
+        if (res) return res;
+      }
       throw new Error('酷我解析失败');
     },
   },
@@ -919,13 +947,33 @@ const PLATFORMS = {
       const encName = sep < 0 ? '' : String(raw).slice(sep + 1);
       const name = encName ? unb64url(encName) : '';
       const br = { '128k': 'PQ', '320k': 'HQ', flac: 'SQ' }[quality] || 'HQ';
-      const d = await jget(
-        `https://oiapi.net/api/MiGu_Music?msg=${encodeURIComponent(name)}&br=${br}&n=1`
-      );
+      // 必须带 copyrightId：同名歌曲很多（如「达尔文」原版 vs 进化版），
+      // 只按歌名查会拿到别的版本，随后版权校验必然失败。
+      const cid = copyrightId ? `&copyrightId=${encodeURIComponent(copyrightId)}` : '';
+      const api = `https://oiapi.net/api/MiGu_Music?msg=${encodeURIComponent(name)}&br=${br}&n=1${cid}`;
+      // 上游偶发「系统繁忙」(code -2)，重试一次再判定失败
+      let d;
+      for (let i = 0; i < 2; i++) {
+        try {
+          d = await jget(api, {}, 10000);
+          if (d?.data?.url) break;
+        } catch {}
+        if (i === 0) await sleep(300);
+      }
       const data = d?.data;
-      if (data?.url && (!copyrightId || !data.copyrightId || String(data.copyrightId) === String(copyrightId))) {
+      if (!data?.url) throw new Error('咪咕解析失败');
+      if (!copyrightId || !data.copyrightId || String(data.copyrightId) === String(copyrightId)) {
         return data.url;
       }
+      // 版权 ID 不匹配时，只在歌名归一化后完全相同才放行：
+      // 容忍「渡（电影《四渡》主题曲）」vs「渡」、大小写/空格差异；
+      // 拒绝「达尔文」vs「达尔文 II (进化版)」这类实质不同的版本。
+      const norm = (s) =>
+        String(s || '')
+          .toLowerCase()
+          .replace(/[（(【\[].*?[)）】\]]/g, '')
+          .replace(/[\s\-_'"·]/g, '');
+      if (norm(name) && norm(name) === norm(data.song)) return data.url;
       throw new Error('咪咕解析失败或版权不匹配');
     },
     async lyrics(raw) {

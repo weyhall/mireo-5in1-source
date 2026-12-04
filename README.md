@@ -151,15 +151,15 @@ GET /v1/channels/{ch}/discover/{section}?cursor=      # 发现分区（见上表
 GET /v1/channels/{wy|kw|tx|mg}/playlists/{playlistId}/tracks?cursor=   # 歌单曲目
 ```
 
-`trackId` 形如 `wy_347230`、`kg_<hash>_<base64url(歌名|歌手)>`、`mg_60054704965_<base64url(歌名)>`。酷狗和咪咕的 ID 编入了歌名，因为它们的解析接口在 Cloudflare 出口不可靠，ID 必须自解释才能在 stream 阶段走跨平台回退；ID 是确定性的，可安全持久化。
+`trackId` 形如 `wy_347230`、`kg_<hash>_<base64url(歌名|歌手)>`、`kw_<rid>_<base64url(歌名|歌手)>`、`mg_60054704965_<base64url(歌名)>`。酷狗、酷我和咪咕的 ID 编入了歌名，因为解析接口在 Cloudflare 出口不可靠，ID 必须自解释才能在 stream 阶段走跨平台回退；ID 是确定性的，可安全持久化。旧版只有 rid 的酷我 ID 仍然兼容。
 
 ## 架构要点（改代码前必读）
 
-**1. 酷我必须在服务端解跳转**
-`nmobi.kuwo.cn` 对中国大陆以外 IP 直接返回 `407 地区限制`，Cloudflare 出口 IP 全在境外。所以 `kw` 改走 `yy.zddyr.top` 的中转接口，并在 Worker 里把 302 跟随成最终 CDN 直链（`followFinal()`）——否则 Mireo 拿到的地址不支持 Range。
+**1. 网易云优先走 GD，yy 只做兜底**
+`yy.zddyr.top` 中转对未授权用户有**每日 10000 次上限**，耗尽后返回 `429`；QPS 过高还会返回 `503`。所以 `wy.stream()` 优先用独立第三方 `music-api.gdstudio.xyz/api.php?source=netease`（不占 yy 配额），失败才回 yy。
 
-**2. QQ 和酷狗靠跨平台回退**
-QQ 免费直链已关；酷狗官方接口 `m.kugou.com/app/i/getSongInfo.php` 对 Cloudflare 出口 IP 常返回限流错误。两者都回退到「歌名+歌手 → 网易云同曲」。代价是可能挑错版本，冷门歌尤其明显。回退函数 `crossResolveByInfo()` 返回 `{ url, quality }`，如实回报实际音质。
+**2. 酷我 / QQ / 酷狗靠跨平台回退**
+酷我走 yy 中转，配额耗尽时用 ID 里编入的「歌名+歌手」回退到网易云（GD 通道）；QQ 免费直链已关、酷狗官方接口常被限流，两者同样回退到网易云。代价是可能挑错版本，冷门歌尤其明显。`crossResolveByInfo()` 返回 `{ url, quality }`，如实回报实际音质。
 
 **3. 酷我榜单的 `pn` 是 0 基页码**
 `ksong.s` 的 `pn=0` 是第 1 页、`pn=1` 是第 2 页，不是条目偏移。对外统一用条目偏移当 cursor，内部换算 `pn = floor(cursor / 30)`。
@@ -185,13 +185,16 @@ QQ 免费直链已关；酷狗官方接口 `m.kugou.com/app/i/getSongInfo.php` �
 **10. 咪咕歌单走 MIGUM3.0**
 老接口 `m.music.migu.cn/migu/remoting/playlist_bycolumnid_tag` 从 Cloudflare 出口返回 SPA HTML；`app.c.nf.migu.cn/MIGUM3.0/v1.0/template/musiclistplaza-listbytag` 正常。`itemList` 混有广告位，按 `actionUrl` 含 `song-list-info` 过滤；封面是 `/data/oss/...` 相对路径，用 `mgPic()` 补图片域名。曲目接口 `MIGUM3.0/resource/playlist/song/v2.0` 返回的 `copyrightId` 与搜索接口一致，直接复用 `mg.stream()`。
 
+**11. 咪咕解析带版权 ID + 歌名归一化兜底**
+`oiapi.net` 的 `copyrightId` 参数不是硬过滤，同名歌仍可能返回别的版本。解析时传 `copyrightId` 优先精确匹配；ID 不一致时只放行歌名归一化后完全相同的版本——容忍「渡（电影《四渡》主题曲）」vs「渡」、大小写/空格差异，拒绝「达尔文」vs「达尔文 II (进化版)」这类实质不同的版本。上游偶发 `code -2 系统繁忙` 会重试一次。
+
 ## 已知限制
 
 1. **酷我 flac 拿不到**，自动降级 320k，`quality` 字段会如实回报。
 2. **酷狗官方通道只给 128k**；Cloudflare 出口被限流时走网易云回退拿 320k。付费曲在两端都可能拿不到。
 3. **QQ / 酷狗可能匹配错版本**，同名不同版本很常见。
 4. **`randomSongs` 每次刷新内容都变**，这是分区语义本身决定的。
-5. **免费聚合接口随时会死**。挂了改 `PLATFORMS.<频道>.search/stream` 里的 URL 即可，结构是分层的，换上游不动其他代码。已确认死掉并从代码中移除的：`musicserver.haitangw.cc`（APP_UPGRADE_REQUIRED）、`103.79.184.97`（仅 HTTP）、Meting 公共实例、`c.wwwweb.top/music/url`（410 / ECONNRESET）。
+5. **免费聚合接口随时会死或限流**。挂了改 `PLATFORMS.<频道>.search/stream` 里的 URL 即可，结构是分层的，换上游不动其他代码。`yy.zddyr.top` 未授权用户每天 10000 次上限，个人自听够用，公开分享会很快耗尽——建议部署后设 `API_KEY`（见上文），别把地址到处发。已确认死掉并从代码中移除的：`musicserver.haitangw.cc`（APP_UPGRADE_REQUIRED）、`103.79.184.97`（仅 HTTP）、Meting 公共实例、`c.wwwweb.top/music/url`（410 / ECONNRESET）。
 6. **版权**。解析的是各平台版权内容，仅供个人自用研究。别公开分发、别商用。
 
 ## 本地调试
