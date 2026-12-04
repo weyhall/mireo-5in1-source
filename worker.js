@@ -174,6 +174,13 @@ function httpsUrl(u) {
   return s.startsWith('http://') ? `https://${s.slice(7)}` : s;
 }
 
+/** 咪咕 MIGUM3.0 的封面常是 /data/oss/... 相对路径，补上官方图片域名 */
+const mgPic = (p) => {
+  if (!p) return null;
+  const s = String(p);
+  return httpsUrl(s.startsWith('/') ? `https://d.musicapp.migu.cn${s}` : s);
+};
+
 /** QQ 曲目统一映射（搜索结果与歌单曲目字段结构一致） */
 function txTrack(s) {
   return {
@@ -304,6 +311,7 @@ function randomOffset(total) {
 const WY_REF = { Referer: 'https://music.163.com/', Cookie: 'appver=2.0.2' };
 const QQ_REF = { Referer: 'https://y.qq.com/' };
 const KG_REF = { Referer: 'https://www.kugou.com/' };
+const MG_REF = { Referer: 'https://music.migu.cn/' };
 
 const PLATFORMS = {
   /* ---------------- 网易云 ---------------- */
@@ -814,6 +822,7 @@ const PLATFORMS = {
     name: '咪咕音乐',
     qualities: ['128k', '320k', 'flac'],
     hasLyrics: true,
+    sections: ['playlists'],
     async search(q, page) {
       const sw = encodeURIComponent(
         '{"song":1,"album":0,"singer":0,"tagSong":0,"mvSong":0,"bestShow":1,"songlist":0}'
@@ -833,12 +842,76 @@ const PLATFORMS = {
           artist: (s.singers || []).map((a) => clean(a.name)).join(' / '),
           album: clean(s.albums?.[0]?.name),
           duration: null,
-          artworkUrl: httpsUrl(s.imgItems?.[0]?.img || s.albumImgs?.[0]?.img),
+          artworkUrl: mgPic(s.imgItems?.[0]?.img || s.albumImgs?.[0]?.img),
           albumId: s.albums?.[0]?.id ? `mg_${s.albums[0].id}` : null,
         })),
         nextPage: page * PAGE_SIZE < total && list.length ? page + 1 : null,
       };
     },
+
+    /**
+     * 推荐歌单：咪咕歌单广场按标签取（30 条一页）。
+     * 老接口 m.music.migu.cn/migu/remoting/* 从 Cloudflare 出口一律跳 SPA，
+     * 新版 MIGUM3.0 模板接口可用；itemList 里混有广告位，按 actionUrl 过滤。
+     */
+    async discoverPlaylists(cursor) {
+      const begin = Math.max(0, parseInt(cursor || '0', 10) || 0);
+      const page = Math.floor(begin / PAGE_SIZE) + 1;
+      const d = await jget(
+        `https://app.c.nf.migu.cn/MIGUM3.0/v1.0/template/musiclistplaza-listbytag?templateVersion=1&tagId=1003449963&pageNumber=${page}`,
+        { headers: MG_REF },
+        12000
+      );
+      const raw = d?.data?.contentItemList?.itemList || [];
+      const playlists = raw
+        .filter((p) => String(p.actionUrl || '').includes('song-list-info'))
+        .map((p) => {
+          const m = String(p.actionUrl).match(/[?&]id=(\d+)/);
+          if (!m) return null;
+          return {
+            id: `mg_${m[1]}`,
+            title: clean(p.title),
+            curator: '',
+            description: p.subTitle ? clean(p.subTitle) : null,
+            trackCount: null,
+            artworkUrl: httpsUrl(p.imageUrl),
+          };
+        })
+        .filter(Boolean);
+      // cursor 保持「条目偏移」语义，内部换算成 1 基页码
+      const hasNext = raw.length >= PAGE_SIZE && !!d?.data?.nextPageUrl;
+      return {
+        playlists,
+        nextCursor: hasNext && playlists.length ? String(page * PAGE_SIZE) : null,
+      };
+    },
+
+    /** 歌单曲目：曲目自带 copyrightId，ID 沿用 mg_<id>_<base64(歌名)>，直接走现有 stream */
+    async playlistTracks(id, cursor) {
+      const begin = Math.max(0, parseInt(cursor || '0', 10) || 0);
+      const page = Math.floor(begin / PAGE_SIZE) + 1;
+      const d = await jget(
+        `https://app.c.nf.migu.cn/MIGUM3.0/resource/playlist/song/v2.0?pageNo=${page}&pageSize=${PAGE_SIZE}&playlistId=${id}`,
+        { headers: MG_REF },
+        12000
+      );
+      if (d?.code && d.code !== '000000') throw new Error('歌单不存在');
+      const list = d?.data?.songList || [];
+      const total = Number(d?.data?.totalCount || 0);
+      return {
+        tracks: list.map((s) => ({
+          id: `mg_${s.copyrightId}_${b64url(s.songName)}`,
+          title: clean(s.songName),
+          artist: (s.singerList || []).map((a) => clean(a.name)).join(' / '),
+          album: clean(s.album),
+          duration: Number(s.duration) || null,
+          artworkUrl: mgPic(s.img1 || s.img2 || s.img3),
+          albumId: s.albumId ? `mg_${s.albumId}` : null,
+        })),
+        nextCursor: list.length && page * PAGE_SIZE < total ? String(page * PAGE_SIZE) : null,
+      };
+    },
+
     async stream(raw, quality) {
       // base64url 本身含 '_'，不能 split('_')，只切第一个分隔符
       const sep = String(raw).indexOf('_');

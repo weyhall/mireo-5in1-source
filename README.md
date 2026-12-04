@@ -4,7 +4,7 @@
 
 把 网易云 / 酷狗 / 酷我 / QQ音乐 / 咪咕 五个平台包成一个符合 **Mireo Open Source API v1** 的音源，跑在 Cloudflare Workers 上。Mireo 不执行任何客户端脚本，只认 HTTP 契约，所以洛雪那类 `.js` 音源永远导不进去——这个 Worker 就是给 Mireo 补上的那台「服务器」。
 
-**本仓库只提供代码，不提供任何公共部署地址或现成配置文件。** 请部署到自己的 Cloudflare 账号，用自己的地址导入。作者在免费额度下的验证结果为契约自检 **46 项全 PASS / 0 FAIL**（五频道搜索/解析/Range、20 个发现分区）。
+**本仓库只提供代码，不提供任何公共部署地址或现成配置文件。** 请部署到自己的 Cloudflare 账号，用自己的地址导入。作者在免费额度下的验证结果为契约自检 **46 项全 PASS / 0 FAIL**（五频道搜索/解析/Range、21 个发现分区）。
 
 ## 自己部署
 
@@ -95,13 +95,13 @@ npx wrangler secret put API_KEY     # 粘贴一串随机字符
 | 酷狗音乐 | `kg` | ✅ | ✅ | ✅ 经跨平台回退 | 降级 320k | — | 5 |
 | 酷我音乐 | `kw` | ✅ | ✅ | ✅ | 降级 320k | — | 5 + 歌单 |
 | QQ音乐 | `tx` | ✅ | ✅ | ✅ 经跨平台回退 | 降级 320k | ✅ | 5 + 歌单 |
-| 咪咕音乐 | `mg` | ✅ | ✅ | ✅ | ✅ | ✅ | — |
+| 咪咕音乐 | `mg` | ✅ | ✅ | ✅ | ✅ | ✅ | 歌单 |
 
 上表是作者在 Cloudflare 免费额度下的实测结果。你的出口 IP 可能被某些上游限制，部署后请以自检结果为准。所有音频直链均返回 `HTTP 206 Partial Content`，可拖动进度条。
 
 ### 发现页分区
 
-Mireo 的「发现」页按 `manifest.channels[].discoverySections` 渲染分区。除了咪咕（没有可用的榜单/歌单接口），其余四个频道各有 5 个榜单分区：
+Mireo 的「发现」页按 `manifest.channels[].discoverySections` 渲染分区。网易云 / 酷狗 / 酷我 / QQ 各有 5 个榜单分区，咪咕只有推荐歌单：
 
 | 频道 | 分区 | 内容 | 数据源 |
 |---|---|---|---|
@@ -128,6 +128,7 @@ Mireo 的「发现」页按 `manifest.channels[].discoverySections` 渲染分区
 | `tx` | `soaringSongs` | 飙升榜（100） | QQ `topid=62` |
 | `tx` | `randomSongs` | 热歌榜随机一页 | 随机起点 |
 | `tx` | `playlists` | 推荐歌单 | QQ 歌单广场（全部 × 最新） |
+| `mg` | `playlists` | 推荐歌单 | 咪咕歌单广场「不知道听什么」标签（30/页） |
 
 翻页统一用 `cursor`（条目偏移），`nextCursor` 为 `null` 表示到底。`randomSongs` 是单页，不提供翻页。
 
@@ -135,7 +136,7 @@ Mireo 的「发现」页按 `manifest.channels[].discoverySections` 渲染分区
 
 歌单点进去可看全部曲目（30 首一页），曲目可直接播放，同样走跨平台回退解析。
 
-**咪咕仍然没有发现页，不是漏了：** 歌单**搜索**能用（`search_all.do` 带 `songlist:1`），但歌单**详情/曲目**、榜单接口全线报 `299996 路由请求不支持`，`pc/bmw/playlist/*` 报 `299997`，`music.migu.cn/v3/api/*` 一律 301 跳 SPA。列表能拿到、点进去没歌，等于放个死卡片，所以不放。
+**咪咕只有推荐歌单，没有榜单分区：** 老接口 `m.music.migu.cn/migu/remoting/*` 从 Cloudflare 出口一律跳 SPA HTML，歌单详情/曲目报 `299996`。改用新版 `app.c.nf.migu.cn` 的 MIGUM3.0 模板接口后，歌单广场按标签取数正常、曲目自带 `copyrightId`，能直接走现有解析。咪咕没有可用的榜单接口，所以不开榜单分区。
 
 酷狗的歌单**列表**源仍然不可用（从 Cloudflare 出口只返回跳转桩，`mobilecdn*.kugou.com/api/v3/special/list` 直接 `Access Deny`），但**榜单**源是通的，所以酷狗的发现页走榜单，不走歌单。
 
@@ -147,7 +148,7 @@ GET /v1/channels/{wy|kg|kw|tx|mg}/tracks/search?q=关键词&page=1
 GET /v1/channels/{ch}/tracks/{trackId}/stream?quality=320k
 GET /v1/channels/{ch}/tracks/{trackId}/lyrics
 GET /v1/channels/{ch}/discover/{section}?cursor=      # 发现分区（见上表）
-GET /v1/channels/{wy|kw|tx}/playlists/{playlistId}/tracks?cursor=   # 歌单曲目
+GET /v1/channels/{wy|kw|tx|mg}/playlists/{playlistId}/tracks?cursor=   # 歌单曲目
 ```
 
 `trackId` 形如 `wy_347230`、`kg_<hash>_<base64url(歌名|歌手)>`、`mg_60054704965_<base64url(歌名)>`。酷狗和咪咕的 ID 编入了歌名，因为它们的解析接口在 Cloudflare 出口不可靠，ID 必须自解释才能在 stream 阶段走跨平台回退；ID 是确定性的，可安全持久化。
@@ -180,6 +181,9 @@ QQ 免费直链已关；酷狗官方接口 `m.kugou.com/app/i/getSongInfo.php` �
 
 **9. QQ 搜索有双通道 + 对冲**
 `client_search_cp`（新版，字段 `mid/title`）对部分 Cloudflare 出口 IP 会直接返回 HTTP 500 或极慢。现在是「对冲请求」：主通道 3.5 秒没回来就同时开 `search_for_qq_cp`（老版，字段 `songmid/songname/albumname`），谁先给出结果用谁，单次超时 15s。两个通道字段名不同，别混用。
+
+**10. 咪咕歌单走 MIGUM3.0**
+老接口 `m.music.migu.cn/migu/remoting/playlist_bycolumnid_tag` 从 Cloudflare 出口返回 SPA HTML；`app.c.nf.migu.cn/MIGUM3.0/v1.0/template/musiclistplaza-listbytag` 正常。`itemList` 混有广告位，按 `actionUrl` 含 `song-list-info` 过滤；封面是 `/data/oss/...` 相对路径，用 `mgPic()` 补图片域名。曲目接口 `MIGUM3.0/resource/playlist/song/v2.0` 返回的 `copyrightId` 与搜索接口一致，直接复用 `mg.stream()`。
 
 ## 已知限制
 
