@@ -144,11 +144,13 @@ function extOf(url) {
 }
 
 function streamDesc(url, quality) {
-  const ext = extOf(url);
+  // 网易云 / 酷狗 / QQ 的解析接口常给 http:// 直链，iOS ATS 会直接拦掉
+  const safeUrl = httpsUrl(url);
+  const ext = extOf(safeUrl);
   // 上游偶尔「要 flac 给 mp3」，如实回报实际音质
   const actual = quality === 'flac' && ext !== 'flac' ? '320k' : quality;
   return {
-    url,
+    url: safeUrl,
     quality: actual,
     mimeType: MIME[ext] || 'audio/mpeg',
     fileExtension: MIME[ext] ? ext : 'mp3',
@@ -395,12 +397,7 @@ const PLATFORMS = {
         const d = await jget(`https://yy.zddyr.top/lx/api/?source=wy&songmid=${id}&quality=${q}`);
         if (d?.url) return d.url;
       } catch {}
-      const d = await jget('https://c.wwwweb.top/music/url', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ source: 'wy', musicId: String(id), quality: q }),
-      });
-      if (d?.url) return d.url;
+      // 备用通道 c.wwwweb.top 已确认失效（410 / ECONNRESET），不再浪费一次请求
       throw new Error('网易云解析失败');
     },
     async lyrics(id) {
@@ -798,20 +795,7 @@ const PLATFORMS = {
     },
 
     async stream(id, quality) {
-      // 1) 直连 QQ 解析通道
-      try {
-        const d = await jget('https://c.wwwweb.top/music/url', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ source: 'tx', musicId: String(id), quality }),
-        });
-        if (d?.url) {
-          const size = await probeSize(d.url);
-          // 小于 1MB 基本是 30 秒试听片段，判为无效
-          if (size === null || size > 1_000_000) return d.url;
-        }
-      } catch {}
-      // 2) 跨平台回退：QQ 免费直链已不可用，用「歌名+歌手」在网易云找同曲
+      // QQ 免费直链通道 c.wwwweb.top 已确认失效（410 / ECONNRESET），直接跨平台回退
       const fallback = await crossResolve(id, quality);
       if (fallback) return fallback;
       throw new Error('QQ 音乐暂无可用的完整音频（免费直链已被上游关闭）');
@@ -856,7 +840,10 @@ const PLATFORMS = {
       };
     },
     async stream(raw, quality) {
-      const [copyrightId, encName] = String(raw).split('_');
+      // base64url 本身含 '_'，不能 split('_')，只切第一个分隔符
+      const sep = String(raw).indexOf('_');
+      const copyrightId = sep < 0 ? String(raw) : String(raw).slice(0, sep);
+      const encName = sep < 0 ? '' : String(raw).slice(sep + 1);
       const name = encName ? unb64url(encName) : '';
       const br = { '128k': 'PQ', '320k': 'HQ', flac: 'SQ' }[quality] || 'HQ';
       const d = await jget(
@@ -869,7 +856,9 @@ const PLATFORMS = {
       throw new Error('咪咕解析失败或版权不匹配');
     },
     async lyrics(raw) {
-      const [copyrightId, encName] = String(raw).split('_');
+      const sep = String(raw).indexOf('_');
+      const copyrightId = sep < 0 ? String(raw) : String(raw).slice(0, sep);
+      const encName = sep < 0 ? '' : String(raw).slice(sep + 1);
       const name = encName ? unb64url(encName) : '';
       const sw = encodeURIComponent('{"song":1,"album":0,"singer":0,"tagSong":0,"mvSong":0,"bestShow":0,"songlist":0}');
       const d = await jget(
@@ -897,23 +886,6 @@ async function followFinal(url) {
   return url;
 }
 
-/** 探测远端文件总长度（读 Content-Range 的 total） */
-async function probeSize(url) {
-  try {
-    const r = await req(url, { headers: { Range: 'bytes=0-1' } }, 5000);
-    const cr = r.headers.get('content-range');
-    if (cr) {
-      const m = cr.match(/\/(\d+)$/);
-      if (m) return Number(m[1]);
-    }
-    const len = r.headers.get('content-length');
-    return len ? Number(len) : null;
-  } catch {
-    return null;
-  }
-}
-
-/** QQ → 网易云 同名曲回退 */
 /** 用「歌名 + 歌手」到网易云找同曲并解析，返回 { url, quality } 如实回报实际音质 */
 async function crossResolveByInfo(title, artist, quality) {
   if (!title) return null;
@@ -944,8 +916,8 @@ async function crossResolve(songmid, quality) {
     if (!info) return null;
     const title = clean(info.title || info.name);
     const singer = clean((info.singer || [])[0]?.name);
-    const res = await crossResolveByInfo(title, singer, quality);
-    return res ? res.url : null;
+    // 保留 { url, quality }，让路由层如实回报回退后拿到的实际音质
+    return await crossResolveByInfo(title, singer, quality);
   } catch {
     return null;
   }
@@ -983,7 +955,7 @@ function buildManifest(env) {
       id: 'mireo-5in1',
       name: '五平台聚合音源',
       description: '网易云 / 酷狗 / 酷我 / QQ / 咪咕 五频道聚合，L1 + 歌词',
-      homepage: 'https://github.com/',
+      homepage: 'https://github.com/weyhall/mireo-5in1-source',
     },
     channels,
   };

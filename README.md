@@ -169,8 +169,8 @@ QQ 免费直链已关；酷狗官方接口 `m.kugou.com/app/i/getSongInfo.php` �
 **5. 咪咕的 trackId 编码了歌名**
 `oiapi.net` 只认歌名不认 ID，ID 必须自解释才能在 stream 阶段复现。
 
-**6. 所有音频 `requiresAuth: false`**
-上游是第三方 CDN，Mireo 硬性规定不得向第三方域发送 Token。直链本身支持 206，所以不做同源代理，省 Workers 带宽。
+**6. 所有音频 `requiresAuth: false`，直链统一转 HTTPS**
+上游是第三方 CDN，Mireo 硬性规定不得向第三方域发送 Token。直链本身支持 206，所以不做同源代理，省 Workers 带宽。网易云 / 酷狗 / QQ 的解析接口常返回 `http://` 直链，iOS ATS 会直接拦掉，`streamDesc()` 统一转成 https（三家 CDN 均实测支持 HTTPS 206）。
 
 **7. `hasLyrics` 和 `lyrics()` 不能同名**
 能力开关叫 `hasLyrics`，解析方法叫 `lyrics()`。同名会被后者覆盖，esbuild 也会报 duplicate key。
@@ -187,7 +187,7 @@ QQ 免费直链已关；酷狗官方接口 `m.kugou.com/app/i/getSongInfo.php` �
 2. **酷狗官方通道只给 128k**；Cloudflare 出口被限流时走网易云回退拿 320k。付费曲在两端都可能拿不到。
 3. **QQ / 酷狗可能匹配错版本**，同名不同版本很常见。
 4. **`randomSongs` 每次刷新内容都变**，这是分区语义本身决定的。
-5. **免费聚合接口随时会死**。挂了改 `PLATFORMS.<频道>.search/stream` 里的 URL 即可，结构是分层的，换上游不动其他代码。已确认死掉的：`musicserver.haitangw.cc`（APP_UPGRADE_REQUIRED）、`103.79.184.97`（仅 HTTP）、Meting 公共实例、`c.wwwweb.top/music/url`（410）。
+5. **免费聚合接口随时会死**。挂了改 `PLATFORMS.<频道>.search/stream` 里的 URL 即可，结构是分层的，换上游不动其他代码。已确认死掉并从代码中移除的：`musicserver.haitangw.cc`（APP_UPGRADE_REQUIRED）、`103.79.184.97`（仅 HTTP）、Meting 公共实例、`c.wwwweb.top/music/url`（410 / ECONNRESET）。
 6. **版权**。解析的是各平台版权内容，仅供个人自用研究。别公开分发、别商用。
 
 ## 本地调试
