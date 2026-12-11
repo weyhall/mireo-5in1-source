@@ -155,11 +155,13 @@ GET /v1/channels/{wy|kw|tx|mg}/playlists/{playlistId}/tracks?cursor=   # 歌单�
 
 ## 架构要点（改代码前必读）
 
-**1. 网易云优先走 GD，yy 只做兜底**
-`yy.zddyr.top` 中转对未授权用户有**每日 10000 次上限**，耗尽后返回 `429`；QPS 过高还会返回 `503`。所以 `wy.stream()` 优先用独立第三方 `music-api.gdstudio.xyz/api.php?source=netease`（不占 yy 配额），失败才回 yy。
+**1. 网易云解析链：GD → yy → meting 代理**
+`yy.zddyr.top` 有每日 10000 次上限，2026-12 起更是域名级 ECONNRESET；`music-api.gdstudio.xyz` 从部分 Cloudflare 出口 IP 返回 520。`wy.stream()` 顺序：GD（真直链、音质准）→ yy → `api.injahow.cn/meting/?server=netease&type=url&id=`（CF 出口可达、返回支持 206 的音频流，但第三方代理音质不可控，保守标 128k）。网易云官方 weapi 需要登录 cookie，匿名返回 code 404，此路不通。
 
 **2. 酷我 / QQ / 酷狗靠跨平台回退**
-酷我解析链：yy 中转 → 跨平回退到网易云 → **酷我官方 `antiserver.kuwo.cn/anti.s` 兜底（只给 128k，但 Cloudflare 出口稳定可用）**。`anti.s` 返回 `{ url, quality: '128k' }`，绝不虚标高音质。回退前用 `baseTitle()` 去掉「(DJ 阿若版)」「(KTV版伴奏)」这类副标题，并在搜索结果里优先挑歌名归一化后完全一致的版本，避免命中蹭关键词的歌。QQ 免费直链已关、酷狗官方接口常被限流，两者同样回退到网易云。`crossResolveByInfo()` 返回 `{ url, quality }`，如实回报实际音质。
+酷我解析链：官方 `antiserver.kuwo.cn/anti.s` → yy 中转 → 跨平回退。`anti.s` 只给 128k，但 Cloudflare 出口稳定可用，返回 `{ url, quality: '128k' }`，绝不虚标。
+
+**跨平回退（`crossResolveByInfo()`）现在是两级**：先用 `baseTitle()` 去掉「(DJ 阿若版)」「(KTV版伴奏)」这类副标题，在网易云搜索结果里优先挑歌名归一化后完全一致的版本；网易云整条链失败后，**再用酷我搜索拿 rid、走 `anti.s` 拿 128k 官方源**。QQ 免费直链已关、酷狗官方接口 `m.kugou.com` 对 CF 出口返回 1002 限流、`wwwapi.kugou.com` 需要有效 cookie，两者都靠这条跨平回退恢复播放。代价是音质普遍降到 128k，且可能匹配到同名的其他版本。
 
 **3. 酷我榜单的 `pn` 是 0 基页码**
 `ksong.s` 的 `pn=0` 是第 1 页、`pn=1` 是第 2 页，不是条目偏移。对外统一用条目偏移当 cursor，内部换算 `pn = floor(cursor / 30)`。
@@ -191,8 +193,8 @@ GET /v1/channels/{wy|kw|tx|mg}/playlists/{playlistId}/tracks?cursor=   # 歌单�
 ## 已知限制
 
 1. **酷我在 Cloudflare 出口常只能拿 128k**：跨平回退到网易云失败时，由官方 `anti.s` 兜底给 128k 官方源，能播但音质有限，`quality` 字段如实回报。`yy.zddyr.top` 域名失效（ECONNRESET）时同样走这条链。
-2. **酷狗官方通道只给 128k**；Cloudflare 出口被限流时走网易云回退拿 320k。付费曲在两端都可能拿不到。
-3. **QQ / 酷狗可能匹配错版本**，同名不同版本很常见。
+2. **酷狗 / QQ 基本只能拿 128k**：官方直链对 Cloudflare 出口不可用，靠跨平回退到酷我官方接口出声。付费曲可能拿不到。
+3. **网易云音质随机**：GD 通道可用时是真 320k/flac，走 meting 代理时音质不可控（标 128k）。**QQ / 酷狗可能匹配错版本**，同名不同版本很常见。
 4. **`randomSongs` 每次刷新内容都变**，这是分区语义本身决定的。
 5. **免费聚合接口随时会死或限流**。挂了改 `PLATFORMS.<频道>.search/stream` 里的 URL 即可，结构是分层的，换上游不动其他代码。`yy.zddyr.top` 未授权用户每天 10000 次上限，且 2026-12 起出现域名级 ECONNRESET（整个服务不可用）；`music-api.gdstudio.xyz` 从本地可用但从部分 Cloudflare 出口 IP 不通。建议部署后设 `API_KEY`（见上文），别把地址到处发。已确认死掉并从代码中移除的：`musicserver.haitangw.cc`（APP_UPGRADE_REQUIRED）、`103.79.184.97`（仅 HTTP）、Meting 公共实例、`c.wwwweb.top/music/url`（410 / ECONNRESET）。
 6. **版权**。解析的是各平台版权内容，仅供个人自用研究。别公开分发、别商用。

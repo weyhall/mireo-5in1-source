@@ -423,10 +423,19 @@ const PLATFORMS = {
         );
         if (d?.url) return d.url;
       } catch {}
-      // 2) yy 中转兜底（免费额度有限，失败时可能返回 429 / 503）
+      // 2) yy 中转兜底（2026-12 起域名级 ECONNRESET，保留但基本不可用）
       try {
         const d = await jget(`https://yy.zddyr.top/lx/api/?source=wy&songmid=${id}&quality=${q}`);
         if (d?.url) return d.url;
+      } catch {}
+      // 3) meting 代理：Cloudflare 出口可达，返回支持 Range 206 的音频流。
+      //    第三方代理音质不可控，保守标 128k（宁可低报不虚标）。
+      try {
+        const mu = `https://api.injahow.cn/meting/?server=netease&type=url&id=${id}`;
+        const probe = await req(mu, { method: 'HEAD' }, 8000);
+        // meting 对无资源 ID 返回 200 但 content-length 极小 / 为 0
+        const len = Number(probe.headers.get('content-length') || 0);
+        if (probe.ok && len !== 0) return { url: mu, quality: '128k' };
       } catch {}
       throw new Error('网易云解析失败');
     },
@@ -1049,14 +1058,36 @@ async function crossResolveByInfo(title, artist, quality) {
     const list = wy.tracks || [];
     // 优先选歌名归一化后完全一致的版本，避免搜到「看花海」这类蹭关键词的曲
     const pick = list.find((t) => baseTitle(t.title) === norm) || list[0];
-    if (!pick) return null;
-    const wyId = pick.id.slice(3);
-    for (const q of QFALLBACK[quality] || ['320k']) {
-      if (!['128k', '320k', 'flac'].includes(q)) continue;
-      try {
-        const url = await PLATFORMS.wy.stream(wyId, q);
-        if (url) return { url, quality: q };
-      } catch {}
+    if (pick) {
+      const wyId = pick.id.slice(3);
+      for (const q of QFALLBACK[quality] || ['320k']) {
+        if (!['128k', '320k', 'flac'].includes(q)) continue;
+        try {
+          const res = await PLATFORMS.wy.stream(wyId, q);
+          const url = typeof res === 'string' ? res : res?.url;
+          if (typeof url === 'string' && /^https?:/.test(url)) {
+            return { url, quality: typeof res === 'string' ? q : res.quality || q };
+          }
+        } catch {}
+      }
+    }
+  } catch {}
+  // 网易云整条链都挂时（GD 520 / yy 530 / meting 无资源），用酷我官方接口兜底。
+  // 酷我搜索与 antiserver 在 Cloudflare 出口都实测可达，稳定给 128k 官方源。
+  try {
+    const kw = await PLATFORMS.kw.search(`${norm} ${artist || ''}`.trim(), 1);
+    const list = kw.tracks || [];
+    const pick = list.find((t) => baseTitle(t.title) === norm) || list[0];
+    if (pick) {
+      const rid = String(pick.id).replace(/^kw_/, '').split('_')[0];
+      const d = await jget(
+        `https://antiserver.kuwo.cn/anti.s?type=convert_url3&rid=${rid}&format=mp3`,
+        { headers: { Referer: 'https://www.kuwo.cn/' } },
+        10000
+      );
+      if (typeof d?.url === 'string' && /^https?:/.test(d.url)) {
+        return { url: d.url, quality: '128k' };
+      }
     }
   } catch {}
   return null;
@@ -1147,6 +1178,7 @@ export default {
     }
 
     if (request.method !== 'GET') return fail('method_not_allowed', '只支持 GET', 405);
+
 
     /* ---- manifest（永不鉴权，供客户端探测 auth 方式） ---- */
     if (path === '/v1/manifest') return json(buildManifest(env));
