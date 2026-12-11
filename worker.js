@@ -45,6 +45,15 @@ const clean = (s) =>
     .replace(/&gt;/g, '>')
     .trim();
 
+/** 跨平回退用：去掉副标题/版本后缀，避免「花海 (DJ 阿若版)」搜成不相干的歌 */
+function baseTitle(s) {
+  return clean(s)
+    .replace(/[（(【\[][^)）】\]]*[)）】\]]/g, ' ')
+    .replace(/\s*(?:DJ|dj|Live|LIVE|Remix|remix|伴奏|纯音乐|现场版|演奏版|翻唱版)\b.*$/i, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
 const b64url = (str) => {
   const bytes = new TextEncoder().encode(String(str));
   let bin = '';
@@ -657,6 +666,27 @@ const PLATFORMS = {
         } catch {}
       }
       const q = { '128k': '128k', '320k': '320k', flac: 'flac' }[quality] || '320k';
+      // 酷我官方 anti.s 不依赖第三方中转，但只给 128k 官方源，作为稳定兜底
+      let officialTried = false;
+      const official = async () => {
+        if (officialTried) return null;
+        officialTried = true;
+        try {
+          const d = await jget(
+            `https://antiserver.kuwo.cn/anti.s?type=convert_url3&rid=${rid}&format=mp3`,
+            { headers: { Referer: 'https://www.kuwo.cn/' } },
+            8000
+          );
+          // 如实标记 128k，避免把低码率当 320k/flac 报给 App
+          if (d?.url) return { url: d.url, quality: '128k' };
+        } catch {}
+        return null;
+      };
+      // 要 128k 时官方源最快，直接用
+      if (q === '128k') {
+        const res = await official();
+        if (res) return res;
+      }
       // 1) yy 中转：有配额时同平台音质最准，失败时（429/503）走回退
       try {
         const d = await jget(`https://yy.zddyr.top/lx/api/?source=kw&rid=${rid}&quality=${q}`);
@@ -667,6 +697,9 @@ const PLATFORMS = {
         const res = await crossResolveByInfo(info.title, info.artist, quality);
         if (res) return res;
       }
+      // 3) 官方兜底
+      const res = await official();
+      if (res) return res;
       throw new Error('酷我解析失败');
     },
   },
@@ -1009,10 +1042,13 @@ async function followFinal(url) {
 
 /** 用「歌名 + 歌手」到网易云找同曲并解析，返回 { url, quality } 如实回报实际音质 */
 async function crossResolveByInfo(title, artist, quality) {
-  if (!title) return null;
+  const norm = baseTitle(title);
+  if (!norm) return null;
   try {
-    const wy = await PLATFORMS.wy.search(`${title} ${artist || ''}`.trim(), 1);
-    const pick = wy.tracks[0];
+    const wy = await PLATFORMS.wy.search(`${norm} ${artist || ''}`.trim(), 1);
+    const list = wy.tracks || [];
+    // 优先选歌名归一化后完全一致的版本，避免搜到「看花海」这类蹭关键词的曲
+    const pick = list.find((t) => baseTitle(t.title) === norm) || list[0];
     if (!pick) return null;
     const wyId = pick.id.slice(3);
     for (const q of QFALLBACK[quality] || ['320k']) {
